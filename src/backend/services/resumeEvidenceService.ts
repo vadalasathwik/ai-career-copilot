@@ -6,6 +6,11 @@ const { Client } = pg
 export const EMBEDDING_MODEL = "gemini-embedding-001:768"
 const EMBEDDING_DIMENSIONS = 768
 
+function offlineMode(): boolean { return process.env.INTERVIEW_OFFLINE_MODE === "true" }
+export function resolveEmbeddingModel(): string {
+  return offlineMode() ? `ollama:${process.env.OLLAMA_EMBEDDING_MODEL?.trim() || "nomic-embed-text"}:768` : EMBEDDING_MODEL
+}
+
 export interface ResumeTextChunk {
   text: string
   startOffset: number
@@ -67,6 +72,24 @@ export function splitResumeTextIntoChunks(text: string): ResumeTextChunk[] {
 }
 
 async function embedTexts(texts: string[]): Promise<number[][]> {
+  if (process.env.NODE_ENV !== "production" && process.env.INTERVIEW_TEST_DETERMINISTIC_EMBEDDINGS === "true") {
+    return texts.map((text) => {
+      const values = Array.from({ length: EMBEDDING_DIMENSIONS }, () => 0)
+      for (const token of text.toLowerCase().match(/[a-z0-9]+/g) ?? []) {
+        const digest = crypto.createHash("sha256").update(token).digest()
+        values[digest.readUInt16BE(0) % EMBEDDING_DIMENSIONS] += 1
+      }
+      return values
+    })
+  }
+  if (offlineMode()) {
+    const baseUrl = (process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434").replace(/\/$/, "")
+    const response = await fetch(`${baseUrl}/api/embed`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: process.env.OLLAMA_EMBEDDING_MODEL?.trim() || "nomic-embed-text", input: texts }) })
+    if (!response.ok) throw new Error(`Local embedding provider returned HTTP ${response.status}`)
+    const body = await response.json() as { embeddings?: unknown }
+    if (!Array.isArray(body.embeddings) || body.embeddings.length !== texts.length || body.embeddings.some((embedding) => !Array.isArray(embedding) || embedding.length !== EMBEDDING_DIMENSIONS)) throw new Error("Local embedding provider returned an unexpected vector shape")
+    return body.embeddings as number[][]
+  }
   const apiKey = process.env.GEMINI_API_KEY?.trim()
   if (!apiKey) throw new Error("Embedding provider is not configured")
 
@@ -97,6 +120,7 @@ export async function ensureResumeEvidenceIndex(resumeId: number, extractedText:
   const chunks = splitResumeTextIntoChunks(extractedText)
   if (chunks.length === 0) return { available: false, candidates: [], reason: "INDEX_UNAVAILABLE" }
 
+  const embeddingModel = resolveEmbeddingModel()
   const client = new Client({ connectionString: databaseUrl() })
   try {
     await client.connect()
@@ -104,7 +128,7 @@ export async function ensureResumeEvidenceIndex(resumeId: number, extractedText:
 
     const existing = await client.query<{ "contentHash": string }>(
       'SELECT "contentHash" FROM "ResumeEvidenceChunk" WHERE "resumeId" = $1 AND "embeddingModel" = $2 ORDER BY "startOffset"',
-      [resumeId, EMBEDDING_MODEL]
+      [resumeId, embeddingModel]
     )
     if (existing.rows.length === chunks.length && existing.rows.every((row, index) => row.contentHash === chunks[index].contentHash)) {
       return { available: true, candidates: [] }
@@ -118,12 +142,12 @@ export async function ensureResumeEvidenceIndex(resumeId: number, extractedText:
     }
 
     await client.query("BEGIN")
-    await client.query('DELETE FROM "ResumeEvidenceChunk" WHERE "resumeId" = $1 AND "embeddingModel" = $2', [resumeId, EMBEDDING_MODEL])
+    await client.query('DELETE FROM "ResumeEvidenceChunk" WHERE "resumeId" = $1 AND "embeddingModel" = $2', [resumeId, embeddingModel])
     for (let index = 0; index < chunks.length; index += 1) {
       const chunk = chunks[index]
       await client.query(
         'INSERT INTO "ResumeEvidenceChunk" ("resumeId", "chunkText", "startOffset", "endOffset", "contentHash", "embeddingModel", "embedding") VALUES ($1, $2, $3, $4, $5, $6, $7::vector)',
-        [resumeId, chunk.text, chunk.startOffset, chunk.endOffset, chunk.contentHash, EMBEDDING_MODEL, vectorLiteral(embeddings[index])]
+        [resumeId, chunk.text, chunk.startOffset, chunk.endOffset, chunk.contentHash, embeddingModel, vectorLiteral(embeddings[index])]
       )
     }
     await client.query("COMMIT")
@@ -138,6 +162,7 @@ export async function ensureResumeEvidenceIndex(resumeId: number, extractedText:
 
 /** Retrieves no more than three chunks, always scoped to the selected resume. */
 export async function retrieveResumeEvidenceCandidates(resumeId: number, requirement: string): Promise<VectorRetrievalResult> {
+  const embeddingModel = resolveEmbeddingModel()
   const client = new Client({ connectionString: databaseUrl() })
   try {
     await client.connect()
@@ -152,7 +177,7 @@ export async function retrieveResumeEvidenceCandidates(resumeId: number, require
 
     const result = await client.query<{ chunkText: string; startOffset: number; endOffset: number; similarity: number }>(
       'SELECT "chunkText", "startOffset", "endOffset", 1 - ("embedding" <=> $3::vector) AS similarity FROM "ResumeEvidenceChunk" WHERE "resumeId" = $1 AND "embeddingModel" = $2 ORDER BY "embedding" <=> $3::vector LIMIT 3',
-      [resumeId, EMBEDDING_MODEL, vectorLiteral(queryEmbedding)]
+      [resumeId, embeddingModel, vectorLiteral(queryEmbedding)]
     )
     return { available: true, candidates: result.rows.map((row) => ({ text: row.chunkText, startOffset: row.startOffset, endOffset: row.endOffset, similarity: Number(row.similarity) })) }
   } catch {

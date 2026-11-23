@@ -5,7 +5,8 @@ import { prisma } from "@/backend/db/prisma"
 import {
   analyzeResumeQuality,
   MissingApiKeyError,
-  GeminiAnalysisError
+  GeminiAnalysisError,
+  type ResumeReviewTestProviderScenario
 } from "@/backend/services/aiService"
 
 const qualityRequestSchema = z.object({
@@ -74,10 +75,14 @@ export async function POST(req: Request) {
   try {
     const forceMock =
       process.env.NODE_ENV !== "production" && req.headers.get("x-test-mock-gemini") === "true"
+    const scenarioHeader = process.env.NODE_ENV !== "production" ? req.headers.get("x-test-resume-review-provider") : null
+    const allowedScenarios: ResumeReviewTestProviderScenario[] = ["primary-success", "primary-503-fallback-success", "primary-504-fallback-success", "all-transient-failures", "invalid-credentials"]
+    const testProviderScenario = allowedScenarios.find((scenario) => scenario === scenarioHeader)
 
     const report = await analyzeResumeQuality({
       resumeText: resume.extractedText,
-      forceMock
+      forceMock,
+      testProviderScenario
     })
 
     const savedRecord = await prisma.resumeAnalysis.create({

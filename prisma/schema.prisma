@@ -25,6 +25,7 @@ model User {
   analyses     ResumeAnalysis[]
   applications JobApplication[]
   matches      JobMatch[]
+  interviewSessions MockInterviewSession[]
 }
 
 model Resume {
@@ -42,8 +43,76 @@ model Resume {
   analyses      ResumeAnalysis[]
   matches       JobMatch[]
   evidenceChunks ResumeEvidenceChunk[]
+  interviewSessions MockInterviewSession[]
 
   @@index([userId])
+}
+
+enum MockInterviewSessionStatus {
+  ACTIVE
+  COMPLETED
+}
+
+enum MockInterviewTurnType {
+  ORIGINAL
+  FOLLOW_UP
+}
+
+model MockInterviewSession {
+  id                   String                     @id @default(cuid())
+  userId               Int
+  user                 User                       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  resumeId             Int
+  resume               Resume                     @relation(fields: [resumeId], references: [id], onDelete: Cascade)
+  jobDescription       String                     @db.Text
+  role                 String?
+  company              String?
+  questions            Json
+  currentQuestionIndex Int                        @default(0)
+  currentPrompt        String                     @db.Text
+  turnType             MockInterviewTurnType      @default(ORIGINAL)
+  status               MockInterviewSessionStatus @default(ACTIVE)
+  version              Int                        @default(0)
+  createdAt            DateTime                   @default(now())
+  updatedAt            DateTime                   @updatedAt
+  turns                MockInterviewTurn[]
+  practiceAttempts     MockInterviewPracticeAttempt[]
+
+  @@index([userId, resumeId, status, updatedAt])
+}
+
+model MockInterviewTurn {
+  id           Int                   @id @default(autoincrement())
+  sessionId    String
+  session      MockInterviewSession  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  submissionId String
+  prompt       String                @db.Text
+  answer       String                @db.Text
+  turnType     MockInterviewTurnType
+  feedback     Json
+  search       Json?
+  createdAt    DateTime              @default(now())
+  practiceAttempts MockInterviewPracticeAttempt[]
+
+  @@unique([sessionId, submissionId])
+  @@index([sessionId, createdAt])
+}
+
+model MockInterviewPracticeAttempt {
+  id             Int                  @id @default(autoincrement())
+  sessionId      String
+  session        MockInterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  originalTurnId Int
+  originalTurn   MockInterviewTurn    @relation(fields: [originalTurnId], references: [id], onDelete: Cascade)
+  submissionId   String
+  answer         String               @db.Text
+  feedback       Json
+  search         Json?
+  createdAt      DateTime             @default(now())
+
+  @@unique([sessionId, submissionId])
+  @@index([sessionId, createdAt])
+  @@index([originalTurnId])
 }
 
 model ResumeEvidenceChunk {

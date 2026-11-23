@@ -1,8 +1,6 @@
 import fs from "node:fs"
 import path from "node:path"
 import crypto from "node:crypto"
-import mammoth from "mammoth"
-import { PDFParse } from "pdf-parse"
 import { prisma } from "@/backend/db/prisma"
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024 // 5 MB
@@ -167,6 +165,9 @@ export async function extractText(buffer: Buffer, ext: string): Promise<string> 
   if (ext === ".pdf") {
     try {
       await ensurePdfWorkerInitialized()
+      // Keep heavyweight PDF.js code out of listing/read-only routes such as
+      // GET /api/resumes. Next only loads it when a PDF is actually uploaded.
+      const { PDFParse } = await import("pdf-parse")
       const parser = new PDFParse({ data: buffer })
       const res = await parser.getText()
       await parser.destroy()
@@ -189,6 +190,7 @@ export async function extractText(buffer: Buffer, ext: string): Promise<string> 
     }
   } else {
     try {
+      const { default: mammoth } = await import("mammoth")
       const result = await mammoth.extractRawText({ buffer })
       const text = result.value?.trim() ?? ""
       if (!text || text.length === 0) {

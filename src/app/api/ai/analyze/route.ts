@@ -6,8 +6,12 @@ import {
   analyzeJobMatchWithGemini,
   MissingApiKeyError,
   GeminiAnalysisError,
+  LocalJobMatchProviderError,
+  JobMatchAnalysisReport,
   StructuredResumeAnalysis
 } from "@/backend/services/aiService"
+import { hasValidatedJobRequirements, sanitizeJobDescription } from "@/backend/services/jobDescriptionService"
+import { evaluateJobMatchLocally } from "@/backend/services/scoringEngine"
 
 const analyzeRequestSchema = z.object({
   resumeId: z.coerce
@@ -25,6 +29,44 @@ const analyzeRequestSchema = z.object({
     .min(30, "Please provide a detailed job description of at least 30 characters for meaningful ATS analysis.")
     .max(25000, "Job description exceeds the maximum limit of 25,000 characters.")
 })
+
+const offlineJobMatchSchema = z.object({
+  matchScore: z.number().int().min(0).max(100),
+  scoreExplanation: z.string().trim().min(1),
+  matchingSkills: z.array(z.string().trim().min(1)),
+  missingRequiredSkills: z.array(z.string().trim().min(1)),
+  partiallyMatchingSkills: z.array(z.object({ skill: z.string(), candidateHas: z.string(), explanation: z.string() })),
+  experienceGaps: z.array(z.string().trim().min(1)),
+  educationRequirements: z.array(z.string().trim().min(1)),
+  truthfulKeywords: z.array(z.string().trim().min(1)),
+  tailoredImprovements: z.array(z.string().trim().min(1)),
+  summary: z.string().trim().min(1),
+  aiExplanation: z.string().trim().min(1).optional(),
+  aiExplanationUnavailable: z.boolean().optional()
+})
+
+function buildOfflineJobMatch(input: Parameters<typeof evaluateJobMatchLocally>[0]): JobMatchAnalysisReport {
+  const local = evaluateJobMatchLocally(input)
+  const report = {
+    matchScore: local.matchScore,
+    scoreExplanation: local.summary,
+    matchingSkills: [...local.requiredSkillsMatched, ...local.preferredSkillsMatched],
+    missingRequiredSkills: [...local.requiredSkillsMissing, ...local.preferredSkillsMissing],
+    partiallyMatchingSkills: [],
+    experienceGaps: local.reasonsForMatch,
+    educationRequirements: [],
+    truthfulKeywords: [...local.requiredSkillsMatched, ...local.preferredSkillsMatched],
+    tailoredImprovements: local.actionableRecommendations,
+    summary: local.summary
+  }
+  const validated = offlineJobMatchSchema.safeParse(report)
+  if (!validated.success) {
+    const fields = Array.from(new Set(validated.error.issues.map((issue) => issue.path.join(".") || "root")))
+    console.error("[Offline Job Match] deterministic_report_invalid", { fields })
+    throw new GeminiAnalysisError("Offline Job Match could not produce a valid evidence-based report. Please edit the job description and try again.", 500)
+  }
+  return validated.data
+}
 
 export async function POST(req: Request) {
   const auth = await authenticateApiUser()
@@ -53,7 +95,11 @@ export async function POST(req: Request) {
     )
   }
 
-  const { resumeId, targetRole, jobDescription } = validation.data
+  const { resumeId, targetRole } = validation.data
+  const jobDescription = sanitizeJobDescription(validation.data.jobDescription)
+  if (!hasValidatedJobRequirements(jobDescription)) {
+    return NextResponse.json({ success: false, code: "NO_USABLE_REQUIREMENTS", message: "We couldn’t find enough job requirements. Edit the job description and try again." }, { status: 400 })
+  }
 
   // 2. Load resume and verify ownership strictly
   const resume = await prisma.resume.findUnique({
@@ -84,17 +130,39 @@ export async function POST(req: Request) {
     )
   }
 
-  // 3. Perform Gemini AI analysis
+  // 3. In offline mode, build the complete evidence-based report before the
+  // optional local-model explanation. A provider failure must not block users
+  // from continuing to Interview Prep when deterministic evidence is valid.
   try {
     const forceMock =
       process.env.NODE_ENV !== "production" && req.headers.get("x-test-mock-gemini") === "true"
-
-    const jobMatch = await analyzeJobMatchWithGemini({
-      resumeText: resume.extractedText,
-      jobDescription,
-      targetRole,
-      forceMock
-    })
+    const offline = process.env.INTERVIEW_OFFLINE_MODE === "true"
+    let jobMatch: JobMatchAnalysisReport
+    if (offline) {
+      const deterministic = buildOfflineJobMatch({
+        resumeText: resume.extractedText,
+        candidateSkills: resume.skills,
+        jobTitle: targetRole,
+        jobCompany: "Target company",
+        jobDescription,
+        jobSkills: []
+      })
+      try {
+        const modelJobMatch = await analyzeJobMatchWithGemini({ resumeText: resume.extractedText, jobDescription, targetRole, forceMock })
+        // Preserve only an optional explanation; all scored evidence remains
+        // owned by the deterministic engine above.
+        jobMatch = { ...deterministic, aiExplanation: modelJobMatch.scoreExplanation }
+      } catch (error) {
+        if (!(error instanceof LocalJobMatchProviderError) && !(error instanceof GeminiAnalysisError)) throw error
+        const diagnostic = error instanceof LocalJobMatchProviderError
+          ? { category: error.category, affectedFields: error.affectedFields }
+          : { category: "provider_unavailable", affectedFields: [] }
+        console.warn("[Offline Job Match] ai_explanation_unavailable", diagnostic)
+        jobMatch = { ...deterministic, aiExplanationUnavailable: true }
+      }
+    } else {
+      jobMatch = await analyzeJobMatchWithGemini({ resumeText: resume.extractedText, jobDescription, targetRole, forceMock })
+    }
 
     // 4. Persist analysis to PostgreSQL
     const savedRecord = await prisma.resumeAnalysis.create({
@@ -116,6 +184,7 @@ export async function POST(req: Request) {
     return NextResponse.json(
       {
         success: true,
+        jobDescription,
         jobMatch,
         analysis: {
           id: savedRecord.id,

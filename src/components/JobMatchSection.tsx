@@ -11,7 +11,8 @@ interface ResumeSummary {
 
 interface JobMatchSectionProps {
   currentResume: ResumeSummary | null
-  onPrepareForInterview: (context: { resumeId: number; jobDescription: string; role?: string }) => void
+  onPrepareForInterview: (context: { resumeId: number; jobDescription: string; role?: string; company?: string }) => void
+  editRequest?: number
 }
 
 interface InterviewPracticeQuestion {
@@ -28,6 +29,7 @@ interface CompletedMatch {
   result: JobMatchAnalysisReport
   resumeId: number
   jobDescription: string
+  editRequest: number
 }
 
 export function InterviewPrep({ resumeId, jobDescription }: { resumeId: number; jobDescription: string }) {
@@ -104,7 +106,7 @@ export function InterviewPrep({ resumeId, jobDescription }: { resumeId: number; 
   )
 }
 
-export default function JobMatchSection({ currentResume, onPrepareForInterview }: JobMatchSectionProps) {
+export default function JobMatchSection({ currentResume, onPrepareForInterview, editRequest = 0 }: JobMatchSectionProps) {
   const [inputMode, setInputMode] = useState<"paste" | "url">("paste")
   const [jobUrl, setJobUrl] = useState("")
   const [fetchingUrl, setFetchingUrl] = useState(false)
@@ -120,10 +122,12 @@ export default function JobMatchSection({ currentResume, onPrepareForInterview }
   const matchController = useRef<AbortController | null>(null)
   const urlController = useRef<AbortController | null>(null)
   const matchResult = completedMatch?.result ?? null
+  const roleAlreadyNamesCompany = Boolean(jobCompany.trim() && targetRole.toLowerCase().includes(jobCompany.trim().toLowerCase()))
   const hasCurrentMatch = Boolean(
     completedMatch &&
     completedMatch.resumeId === currentResume?.id &&
-    completedMatch.jobDescription === jobDescription.trim()
+    completedMatch.jobDescription === jobDescription.trim() &&
+    completedMatch.editRequest === editRequest
   )
 
   useEffect(() => () => { matchController.current?.abort(); urlController.current?.abort() }, [])
@@ -205,7 +209,12 @@ export default function JobMatchSection({ currentResume, onPrepareForInterview }
       matchController.current = controller
       const res = await fetch("/api/ai/analyze", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(process.env.NODE_ENV !== "production" && new URLSearchParams(window.location.search).get("mockGemini") === "true"
+            ? { "x-test-mock-gemini": "true" }
+            : {})
+        },
         signal: controller.signal, body: JSON.stringify({
           resumeId: currentResume.id,
           targetRole: targetRole.trim() || "Specified Position",
@@ -218,7 +227,9 @@ export default function JobMatchSection({ currentResume, onPrepareForInterview }
         throw new Error(data.message || "Job match analysis failed.")
       }
 
-      setCompletedMatch({ result: data.jobMatch || data.analysis, resumeId: currentResume.id, jobDescription: jobDescription.trim() })
+      const cleanedDescription = typeof data.jobDescription === "string" ? data.jobDescription : jobDescription.trim()
+      setJobDescription(cleanedDescription)
+      setCompletedMatch({ result: data.jobMatch || data.analysis, resumeId: currentResume.id, jobDescription: cleanedDescription, editRequest })
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === "AbortError") return
       setMatchError(err instanceof Error ? err.message : "Job match analysis failed.")
@@ -467,11 +478,17 @@ export default function JobMatchSection({ currentResume, onPrepareForInterview }
               </span>
               <h3 className="text-lg font-bold text-white tracking-tight mt-0.5">
                 {targetRole || "Target Job Position"}{" "}
-                {jobCompany && <span className="text-neutral-400 font-normal">at {jobCompany}</span>}
+                {jobCompany && !roleAlreadyNamesCompany && <span className="text-neutral-400 font-normal">at {jobCompany}</span>}
               </h3>
               <p className="text-xs text-neutral-300 mt-1 max-w-xl leading-relaxed">
-                {matchResult.scoreExplanation || matchResult.summary}
+                {matchResult.summary}
               </p>
+              {matchResult.aiExplanationUnavailable && (
+                <p className="text-[11px] text-neutral-500 mt-2">AI explanation was unavailable. This report uses verified resume and job-requirement evidence.</p>
+              )}
+              {!matchResult.aiExplanationUnavailable && matchResult.aiExplanation && (
+                <p className="text-[11px] text-neutral-400 mt-2 max-w-xl leading-relaxed">AI context: {matchResult.aiExplanation}</p>
+              )}
             </div>
 
             <div className="flex items-center gap-3 shrink-0 self-start sm:self-auto">
@@ -561,7 +578,7 @@ export default function JobMatchSection({ currentResume, onPrepareForInterview }
 
           <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-4 sm:flex sm:items-center sm:justify-between">
             <div><h4 className="text-sm font-bold text-indigo-950">Ready to practice?</h4><p className="mt-1 text-xs leading-relaxed text-indigo-800">Use this role and your selected resume to generate evidence-backed interview questions.</p></div>
-            <button type="button" onClick={() => onPrepareForInterview({ resumeId: completedMatch.resumeId, jobDescription: completedMatch.jobDescription, role: targetRole.trim() || undefined })} className="mt-3 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 sm:mt-0">Prepare for this interview</button>
+            <button type="button" onClick={() => onPrepareForInterview({ resumeId: completedMatch.resumeId, jobDescription: completedMatch.jobDescription, role: targetRole.trim() || undefined, company: jobCompany.trim() || undefined })} className="mt-3 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 sm:mt-0">Prepare for this interview</button>
           </div>
 
           {/* Partially Matching Skills */}

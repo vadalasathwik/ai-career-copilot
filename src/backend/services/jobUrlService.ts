@@ -1,7 +1,84 @@
 import dns from "dns"
 import { promisify } from "util"
+import { hasValidatedJobRequirements, sanitizeJobDescription } from "@/backend/services/jobDescriptionService"
+import { extractJobPostingWithGemini, MissingApiKeyError, GeminiAnalysisError } from "@/backend/services/aiService"
 
 const lookupAsync = promisify(dns.lookup)
+
+type TestJobPageFixture = { status?: number; html?: string }
+
+type StructuredJobPosting = { title?: string; company?: string; description?: string }
+
+function textFromMarkup(value: string): string {
+  return value
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<\/(?:p|div|li|h[1-6]|section|article|br)>/gi, "\n")
+    .replace(/<br\s*\/?\s*>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&quot;/g, '"')
+    .replace(/[^\S\r\n]+/g, " ").replace(/\n{3,}/g, "\n\n").trim()
+}
+
+/** Reads public JobPosting JSON-LD before page scripts are removed. */
+function extractStructuredJobPosting(html: string): StructuredJobPosting | null {
+  const scripts = html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) ?? []
+  const visit = (value: unknown): StructuredJobPosting | null => {
+    if (Array.isArray(value)) return value.map(visit).find(Boolean) ?? null
+    if (!value || typeof value !== "object") return null
+    const item = value as Record<string, unknown>
+    if (item["@graph"]) {
+      const graphMatch = visit(item["@graph"])
+      if (graphMatch) return graphMatch
+    }
+    const types = Array.isArray(item["@type"]) ? item["@type"] : [item["@type"]]
+    const isJobPosting = types.some((type) => String(type).toLowerCase() === "jobposting")
+    const rawDescription = typeof item.description === "string" ? item.description : typeof item.jobDescription === "string" ? item.jobDescription : undefined
+    const title = typeof item.title === "string" ? item.title : typeof item.jobTitle === "string" ? item.jobTitle : undefined
+    const hasJobLikeFields = Boolean(title && rawDescription && textFromMarkup(rawDescription).length >= 80 && (item.hiringOrganization || item.company || item.organization))
+    if (!isJobPosting && !hasJobLikeFields) {
+      for (const child of Object.values(item)) {
+        const nested = visit(child)
+        if (nested) return nested
+      }
+      return null
+    }
+    const organization = item.hiringOrganization
+    const rawCompany = organization && typeof organization === "object" && "name" in organization ? (organization as Record<string, unknown>).name : item.company ?? item.organization
+    const company = typeof rawCompany === "string" ? rawCompany : rawCompany && typeof rawCompany === "object" && "name" in rawCompany ? String((rawCompany as Record<string, unknown>).name ?? "") : undefined
+    const description = rawDescription ? textFromMarkup(rawDescription) : undefined
+    return { title: title?.trim(), company: company?.trim() || undefined, description: description || undefined }
+  }
+  for (const script of scripts) {
+    if (!/application\/(?:ld\+)?json|__NEXT_DATA__/i.test(script)) continue
+    const raw = script.replace(/^<script\b[^>]*>/i, "").replace(/<\/script>$/i, "").trim()
+    try {
+      const match = visit(JSON.parse(raw))
+      if (match?.description) return match
+    } catch { /* Invalid publisher JSON-LD is ignored. */ }
+  }
+  return null
+}
+
+async function fetchPublicJobPage(url: string, init: RequestInit): Promise<Response> {
+  // Used only by the isolated route test. Production retains the normal public
+  // fetch path and all URL validation happens before this helper is called.
+  const fixture = process.env.NODE_ENV !== "production"
+    ? process.env.INTERVIEW_TEST_JOB_URL_PAGE_FIXTURE
+    : undefined
+  if (fixture) {
+    try {
+      const parsed = JSON.parse(fixture) as TestJobPageFixture
+      return new Response(parsed.html ?? "", {
+        status: parsed.status ?? 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" }
+      })
+    } catch {
+      throw new Error("Invalid isolated job URL page fixture.")
+    }
+  }
+  return fetch(url, init)
+}
 
 export interface JobUrlFetchResult {
   success: boolean
@@ -11,6 +88,25 @@ export interface JobUrlFetchResult {
   description?: string
   canPasteManually: boolean
   message?: string
+}
+
+/** Remove a known aggregator suffix without treating every "at" as a delimiter. */
+export function normalizeJobIdentity(title?: string, company?: string): { title?: string; company?: string } {
+  const clean = (value?: string) => value?.replace(/\s+/g, " ").trim() || undefined
+  const rawTitle = clean(title)
+  const rawCompany = clean(company)
+  if (!rawTitle) return { title: rawTitle, company: rawCompany }
+
+  // Some public job aggregators append their own branding after the actual
+  // company. Match that named tail only: titles/companies containing "at"
+  // otherwise remain untouched and editable in Job Match.
+  const noise = /\s+at\s+Lab Automation Jobs(?:\s+at\s+[^|–—]+)?$/i
+  const withoutNoise = rawTitle.replace(noise, "").trim()
+  const match = withoutNoise.match(/^(.+?)\s+at\s+(.+)$/i)
+  if (!match) return { title: withoutNoise, company: rawCompany }
+  const parsedTitle = clean(match[1])
+  const parsedCompany = clean(match[2])
+  return { title: parsedTitle, company: parsedCompany || rawCompany }
 }
 
 /**
@@ -97,6 +193,7 @@ export async function validateJobUrl(urlString: string): Promise<{ valid: boolea
  * Strips HTML tags, script, style, and navigation elements to extract clean readable text.
  */
 function extractTextFromHtml(html: string): { title?: string; company?: string; text: string } {
+  const structured = extractStructuredJobPosting(html)
   // Extract Title
   let title: string | undefined
   const ogTitleMatch = html.match(/<meta[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i)
@@ -164,11 +261,22 @@ function extractTextFromHtml(html: string): { title?: string; company?: string; 
     .map((l) => l.trim().replace(/\s+/g, " "))
     .filter((l) => l.length > 0)
 
+  const identity = normalizeJobIdentity(structured?.title ?? title, structured?.company ?? company)
   return {
-    title,
-    company,
-    text: lines.join("\n\n")
+    title: identity.title,
+    company: identity.company,
+    text: [structured?.description, lines.join("\n\n")].filter(Boolean).join("\n\n")
   }
+}
+
+function isClientRenderedEmptyShell(html: string, extractedText: string): boolean {
+  return extractedText.trim().length < 50 &&
+    /<div\b[^>]*\bid=["']root["'][^>]*>\s*<\/div>/i.test(html) &&
+    /<script\b[^>]*\bsrc=["'][^"']+\.js/i.test(html)
+}
+
+function logImportMetadata(metadata: Record<string, unknown>) {
+  console.info("[Job URL import]", metadata)
 }
 
 /**
@@ -190,7 +298,7 @@ export async function fetchJobContentFromUrl(urlString: string): Promise<JobUrlF
     const controller = new AbortController()
     const timeoutId = setTimeout(() => controller.abort(), 8000)
 
-    const response = await fetch(urlString, {
+    const response = await fetchPublicJobPage(urlString, {
       signal: controller.signal,
       redirect: "follow",
       headers: {
@@ -202,6 +310,8 @@ export async function fetchJobContentFromUrl(urlString: string): Promise<JobUrlF
     })
 
     clearTimeout(timeoutId)
+    const finalHostname = (() => { try { return new URL(response.url || urlString).hostname } catch { return "unknown" } })()
+    const contentType = response.headers.get("content-type") ?? "unknown"
 
     // Handle bot walls, auth walls, and paywalls (e.g. LinkedIn authwall, Naukri login wall, Cloudflare)
     if (
@@ -281,17 +391,36 @@ export async function fetchJobContentFromUrl(urlString: string): Promise<JobUrlF
     const extracted = extractTextFromHtml(html)
 
     if (!extracted.text || extracted.text.length < 50) {
+      const emptyShell = isClientRenderedEmptyShell(html, extracted.text)
+      logImportMetadata({ finalHostname, status: response.status, contentType, extractionSource: "none", descriptionLength: extracted.text.length, rejectionReason: emptyShell ? "client_rendered_empty_shell" : "no_readable_posting_text" })
       return {
         success: false,
         url: urlString,
         canPasteManually: true,
-        message:
-          "We could not extract a full job description from this page. Please paste the job description text directly into the text box below."
+        message: emptyShell
+          ? "This page loads job details only inside its app and did not provide a public job description to import. Please paste the job description text directly into the text box below."
+          : "We could not extract a full job description from this page. Please paste the job description text directly into the text box below."
       }
     }
 
     // Limit text to 20,000 characters
-    const cleanDescription = extracted.text.slice(0, 20000)
+    const cleanDescription = sanitizeJobDescription(extracted.text).slice(0, 20000)
+    logImportMetadata({ finalHostname, status: response.status, contentType, extractionSource: "public_page", descriptionLength: cleanDescription.length, rejectionReason: hasValidatedJobRequirements(cleanDescription) ? undefined : "no_validated_requirements" })
+
+    if ((!hasValidatedJobRequirements(cleanDescription) || cleanDescription.length < 80) && process.env.JOB_URL_EXTRACTION_PROVIDER?.trim().toLowerCase() === "gemini") {
+      try {
+        // The model receives only cleaned public posting prose, never raw page
+        // chrome, scripts, or asset-manifest strings.
+        const assisted = await extractJobPostingWithGemini(cleanDescription)
+        const description = sanitizeJobDescription(assisted.description).slice(0, 20000)
+        if (description.length < 80) throw new GeminiAnalysisError("Gemini could not find a usable job description on this page.", 502)
+        const identity = normalizeJobIdentity(assisted.title ?? extracted.title, assisted.company ?? extracted.company)
+        return { success: true, url: urlString, title: identity.title, company: identity.company, description, canPasteManually: false }
+      } catch (error) {
+        const message = error instanceof MissingApiKeyError ? error.message : "We could not extract a usable job description. Please paste the posting text manually."
+        return { success: false, url: urlString, canPasteManually: true, message }
+      }
+    }
 
     return {
       success: true,
